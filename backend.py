@@ -1,10 +1,12 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import chromadb
+import hashlib
 import mysql.connector
 import os
+import posixpath
 import zipfile
 import io
 import json
@@ -18,6 +20,13 @@ model = None
 processor = None
 chroma_client = None
 collection = None
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(512 * 1024 * 1024)))
+MAX_TILE_IMAGE_BYTES = int(os.environ.get("MAX_TILE_IMAGE_BYTES", str(16 * 1024 * 1024 - 1)))
+MAX_TILES_PER_UPLOAD = int(os.environ.get("MAX_TILES_PER_UPLOAD", "10000"))
+
+
+class UploadValidationError(ValueError):
+    pass
 
 
 @asynccontextmanager
@@ -50,6 +59,10 @@ origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=os.environ.get(
+        "CORS_ORIGIN_REGEX",
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -92,6 +105,14 @@ def ensure_auto_metadata_columns(cursor):
     cursor.execute("ALTER TABLE testpiece ADD COLUMN IF NOT EXISTS PrimaryColor VARCHAR(32) DEFAULT NULL")
     cursor.execute("ALTER TABLE testpiece ADD COLUMN IF NOT EXISTS DominantColors MEDIUMTEXT DEFAULT NULL")
     cursor.execute("ALTER TABLE testpiece ADD COLUMN IF NOT EXISTS ColorProfile MEDIUMTEXT DEFAULT NULL")
+    cursor.execute("ALTER TABLE testpiece ADD COLUMN IF NOT EXISTS SourceHash CHAR(64) DEFAULT NULL")
+    cursor.execute(
+        "UPDATE testpiece SET SourceHash = SHA2(Image, 256) "
+        "WHERE SourceHash IS NULL AND Image IS NOT NULL"
+    )
+    cursor.execute("SHOW INDEX FROM testpiece WHERE Key_name = 'idx_testpiece_sourcehash'")
+    if cursor.fetchone() is None:
+        cursor.execute("ALTER TABLE testpiece ADD INDEX idx_testpiece_sourcehash (SourceHash)")
 
 
 def json_text_or_none(value):
@@ -100,6 +121,148 @@ def json_text_or_none(value):
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False)
+
+
+def normalized_archive_path(path):
+    if not isinstance(path, str) or not path.strip():
+        raise UploadValidationError("The export contains an empty file path.")
+
+    path = path.replace("\\", "/")
+    normalized = posixpath.normpath(path)
+    if path.startswith("/") or normalized in ("", ".") or normalized.startswith("../"):
+        raise UploadValidationError(f"Unsafe archive path: {path}")
+    return normalized
+
+
+def validate_tile_image(image_blob, source_path):
+    if not image_blob:
+        raise UploadValidationError(f"Tile image is empty: {source_path}")
+    if len(image_blob) > MAX_TILE_IMAGE_BYTES:
+        raise UploadValidationError(
+            f"Tile image exceeds the {MAX_TILE_IMAGE_BYTES}-byte database limit: {source_path}"
+        )
+
+    try:
+        with Image.open(io.BytesIO(image_blob)) as image:
+            image.verify()
+    except Exception as exc:
+        raise UploadValidationError(f"Tile image is invalid: {source_path}") from exc
+
+
+def parse_upload_archive(contents):
+    if not contents:
+        raise UploadValidationError("The uploaded export is empty.")
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise UploadValidationError(
+            f"The export exceeds the {MAX_UPLOAD_BYTES}-byte upload limit."
+        )
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(contents))
+    except zipfile.BadZipFile as exc:
+        raise UploadValidationError("The uploaded file is not a valid ZIP archive.") from exc
+
+    with archive:
+        members = {}
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            normalized = normalized_archive_path(info.filename)
+            if normalized in members:
+                raise UploadValidationError(f"Duplicate file in export: {normalized}")
+            members[normalized] = info
+
+        annotation_paths = sorted(
+            path for path in members if posixpath.basename(path) == "annotations.json"
+        )
+        if not annotation_paths:
+            raise UploadValidationError("No annotations.json files were found in the export.")
+
+        records = []
+        seen_images = set()
+        seen_hashes = set()
+        for annotation_path in annotation_paths:
+            try:
+                annotations = json.loads(archive.read(members[annotation_path]))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise UploadValidationError(
+                    f"Invalid annotation JSON: {annotation_path}"
+                ) from exc
+
+            if not isinstance(annotations, list):
+                raise UploadValidationError(
+                    f"Annotation data must be a list: {annotation_path}"
+                )
+
+            folder = posixpath.dirname(annotation_path)
+            for position, item in enumerate(annotations, start=1):
+                if not isinstance(item, dict):
+                    raise UploadValidationError(
+                        f"Annotation {position} is invalid in {annotation_path}."
+                    )
+
+                annotation = item.get("annotation")
+                if not isinstance(annotation, dict):
+                    raise UploadValidationError(
+                        f"Annotation {position} has no metadata in {annotation_path}."
+                    )
+
+                image_path = item.get("imageUrl")
+                if not isinstance(image_path, str) or not image_path.strip():
+                    raise UploadValidationError(
+                        f"Annotation {position} has no tile image in {annotation_path}."
+                    )
+
+                full_image_path = normalized_archive_path(
+                    posixpath.join(folder, image_path)
+                )
+                folder_prefix = f"{folder}/" if folder else ""
+                if folder_prefix and not full_image_path.startswith(folder_prefix):
+                    raise UploadValidationError(
+                        f"Tile image leaves its annotation folder: {image_path}"
+                    )
+                if full_image_path in seen_images:
+                    raise UploadValidationError(
+                        f"Tile image is referenced more than once: {full_image_path}"
+                    )
+
+                image_info = members.get(full_image_path)
+                if image_info is None:
+                    raise UploadValidationError(
+                        f"Tile image is missing from the export: {full_image_path}"
+                    )
+                if image_info.file_size > MAX_TILE_IMAGE_BYTES:
+                    raise UploadValidationError(
+                        f"Tile image exceeds the database limit: {full_image_path}"
+                    )
+
+                image_blob = archive.read(image_info)
+                validate_tile_image(image_blob, full_image_path)
+                source_hash = hashlib.sha256(image_blob).hexdigest()
+                if source_hash in seen_hashes:
+                    raise UploadValidationError(
+                        f"Duplicate tile image content in export: {full_image_path}"
+                    )
+                seen_images.add(full_image_path)
+                seen_hashes.add(source_hash)
+                records.append(
+                    {
+                        "annotation": annotation,
+                        "image_blob": image_blob,
+                        "source_path": full_image_path,
+                        "source_hash": source_hash,
+                    }
+                )
+
+                if len(records) > MAX_TILES_PER_UPLOAD:
+                    raise UploadValidationError(
+                        f"The export contains more than {MAX_TILES_PER_UPLOAD} tiles."
+                    )
+
+        if not records:
+            raise UploadValidationError("The export contains no tile annotations.")
+
+        return records
 
 
 def connect_db():
@@ -160,107 +323,168 @@ def ensure_existing_images_indexed():
     return collection.count()
 
 
-def insert_data(data, image_data_dict):
+def insert_data(records):
     conn = connect_db()
     cursor = conn.cursor()
-    ensure_auto_metadata_columns(cursor)
-    image_ids = {}
-    
-    for item in data:
-        ann = item.get('annotation', {})
-        image_path = item.get('imageUrl', '')
-        image_blob = image_data_dict.get(image_path)
-        auto_metadata = analyze_tile_image(image_blob, ann)
-        auto_tags = ann.get('AutoTags') or ', '.join(auto_metadata.get('tags', []))
-        auto_keywords = ann.get('AutoKeywords') or auto_metadata.get('keywords', '')
-        primary_color = (ann.get('PrimaryColor') or auto_metadata.get('primaryColor') or '').strip() or None
-        dominant_colors = json_text_or_none(ann.get('DominantColors') or auto_metadata.get('dominantColors'))
-        color_profile = json_text_or_none(ann.get('ColorProfile') or auto_metadata.get('colorProfile'))
-        
-        # Handle GlazeType - convert name to ID
-        glaze_type_name = ann.get('GlazeType', '').strip()
-        glaze_type_id = get_or_create_glaze_type_id(cursor, glaze_type_name) if glaze_type_name else None
-        
-        # Handle SurfaceCondition - convert name to ID  
-        surface_condition_name = ann.get('SurfaceCondition', '').strip()
-        surface_condition_id = get_or_create_surface_condition_id(cursor, surface_condition_name) if surface_condition_name else None
-        
-        # Get firing temperature, handle 0 as None
-        firing_temp = ann.get('FiringTemperature')
-        if firing_temp == 0:
-            firing_temp = None
-            
-        cursor.execute("""
-            INSERT INTO testpiece (
-                BoardID,
-                Image,
-                Color_L,
-                Color_A,
-                Color_B,
-                PrimaryColor,
-                DominantColors,
-                ColorProfile,
-                GlazeTypeID,
-                FiringTemperature,
-                ChemicalComposition,
-                FiringType,
-                SoilType,
-                SurfaceConditionID,
-                AutoTags,
-                AutoKeywords
+    image_rows = []
+    created_count = 0
+    updated_count = 0
+
+    try:
+        ensure_auto_metadata_columns(cursor)
+        conn.commit()
+
+        for record in records:
+            ann = record["annotation"]
+            image_blob = record["image_blob"]
+            source_hash = record["source_hash"]
+            auto_metadata = analyze_tile_image(image_blob, ann)
+            auto_tags = ann.get('AutoTags') or ', '.join(auto_metadata.get('tags', []))
+            auto_keywords = ann.get('AutoKeywords') or auto_metadata.get('keywords', '')
+            primary_color = (ann.get('PrimaryColor') or auto_metadata.get('primaryColor') or '').strip() or None
+            dominant_colors = json_text_or_none(ann.get('DominantColors') or auto_metadata.get('dominantColors'))
+            color_profile = json_text_or_none(ann.get('ColorProfile') or auto_metadata.get('colorProfile'))
+
+            glaze_type_name = str(ann.get('GlazeType') or '').strip()
+            glaze_type_id = get_or_create_glaze_type_id(cursor, glaze_type_name) if glaze_type_name else None
+
+            surface_condition_name = str(ann.get('SurfaceCondition') or '').strip()
+            surface_condition_id = (
+                get_or_create_surface_condition_id(cursor, surface_condition_name)
+                if surface_condition_name else None
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """, (
-            1,  # Default BoardID
-            image_blob,
-            ann.get('ColorL'),
-            ann.get('ColorA'),
-            ann.get('ColorB'),
-            primary_color,
-            dominant_colors,
-            color_profile,
-            glaze_type_id,
-            firing_temp,
-            ann.get('ChemicalComposition'),
-            ann.get('FiringType'),
-            ann.get('SoilType'),
-            surface_condition_id,
-            auto_tags,
-            auto_keywords
-        ))
-        image_ids[cursor.lastrowid] = image_blob
-        
-    conn.commit()
-    cursor.close()
-    conn.close()
-    return image_ids
+
+            firing_temp = ann.get('FiringTemperature')
+            if firing_temp in (0, "", None):
+                firing_temp = None
+
+            values = (
+                1,
+                image_blob,
+                ann.get('ColorL'),
+                ann.get('ColorA'),
+                ann.get('ColorB'),
+                primary_color,
+                dominant_colors,
+                color_profile,
+                glaze_type_id,
+                firing_temp,
+                ann.get('ChemicalComposition'),
+                ann.get('FiringType'),
+                ann.get('SoilType'),
+                surface_condition_id,
+                auto_tags,
+                auto_keywords,
+                source_hash,
+            )
+
+            cursor.execute(
+                "SELECT ID FROM testpiece WHERE SourceHash = %s ORDER BY ID LIMIT 1",
+                (source_hash,),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                tile_id = existing[0]
+                cursor.execute("""
+                    UPDATE testpiece SET
+                        BoardID = %s,
+                        Image = %s,
+                        Color_L = %s,
+                        Color_A = %s,
+                        Color_B = %s,
+                        PrimaryColor = %s,
+                        DominantColors = %s,
+                        ColorProfile = %s,
+                        GlazeTypeID = %s,
+                        FiringTemperature = %s,
+                        ChemicalComposition = %s,
+                        FiringType = %s,
+                        SoilType = %s,
+                        SurfaceConditionID = %s,
+                        AutoTags = %s,
+                        AutoKeywords = %s,
+                        SourceHash = %s
+                    WHERE ID = %s
+                """, values + (tile_id,))
+                updated_count += 1
+            else:
+                cursor.execute("""
+                    INSERT INTO testpiece (
+                        BoardID,
+                        Image,
+                        Color_L,
+                        Color_A,
+                        Color_B,
+                        PrimaryColor,
+                        DominantColors,
+                        ColorProfile,
+                        GlazeTypeID,
+                        FiringTemperature,
+                        ChemicalComposition,
+                        FiringType,
+                        SoilType,
+                        SurfaceConditionID,
+                        AutoTags,
+                        AutoKeywords,
+                        SourceHash
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                """, values)
+                tile_id = cursor.lastrowid
+                created_count += 1
+
+            image_rows.append((tile_id, image_blob))
+
+        conn.commit()
+        return {
+            "images": image_rows,
+            "created": created_count,
+            "updated": updated_count,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
 
 @app.post("/upload")
 async def upload(file: UploadFile = File(...)):
     try:
         contents = await file.read()
-        image_data_dict = {}
-        with zipfile.ZipFile(io.BytesIO(contents)) as z:
-            for name in z.namelist():
-                if name.endswith('annotations.json'):
-                    annotations_json = z.read(name)
-                    annotations = json.loads(annotations_json)
-                    folder = '/'.join(name.split('/')[:-1])
-                    for item in annotations:
-                        img_path = item.get('imageUrl')
-                        if img_path:
-                            full_img_path = f"{folder}/{img_path}" if folder else img_path
-                            try:
-                                image_data_dict[img_path] = z.read(full_img_path)
-                            except KeyError:
-                                print(f"Warning: Image file {full_img_path} not found in zip")
-                                image_data_dict[img_path] = None
-                    image_ids = insert_data(annotations, image_data_dict)
-                    for image_id, image_blob in image_ids.items():
-                        index_tile_image(image_id, image_blob)
-        return {"status": "success", "message": "Data uploaded successfully"}
+        records = parse_upload_archive(contents)
+        import_result = insert_data(records)
+
+        indexed_count = 0
+        index_warnings = []
+        for image_id, image_blob in import_result["images"]:
+            try:
+                index_tile_image(image_id, image_blob)
+                indexed_count += 1
+            except Exception as exc:
+                index_warnings.append(
+                    f"Tile {image_id} was stored but could not be indexed: {str(exc)}"
+                )
+
+        return {
+            "status": "success",
+            "message": (
+                f"Imported {len(records)} tiles "
+                f"({import_result['created']} new, {import_result['updated']} updated)."
+            ),
+            "imported": len(records),
+            "created": import_result["created"],
+            "updated": import_result["updated"],
+            "indexed": indexed_count,
+            "warnings": index_warnings,
+        }
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as e:
-        return {"status": "error", "message": f"Upload failed: {str(e)}"}
+        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}") from e
 
 
 @app.post("/search/image")
